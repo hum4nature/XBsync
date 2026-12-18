@@ -26,7 +26,7 @@ public sealed partial class CloudSaveService
         var target = GetSession(xuid, game, token);
         if (target.Session.Profile.Xuid != target.Xuid)
             throw new XboxServiceException("Backup and replacement are available only for your signed-in Xbox account.");
-        return target;
+        return target with { Management = true };
     }
 
     public async Task<SaveBackup> BackupAllAsync(string xuid, GameTitle game, CancellationToken token)
@@ -199,7 +199,11 @@ public sealed partial class CloudSaveService
             "Preview only unless you explicitly confirm. Xbox cloud writes are experimental and may be refused by the service. " +
             "Close the game on every device. A restore covering several containers is not atomic across containers.";
         if (!await confirm(summary, token).ConfigureAwait(false))
+        {
+            DiagnosticLog.Write("write.preview.cancel");
             return new(false, plan.Backup.ManifestPath, plan.Files.Count);
+        }
+        DiagnosticLog.Write("write.preview.confirmed");
         token.ThrowIfCancellationRequested();
         await ApplyPlanAsync(target, game, plan, token).ConfigureAwait(false);
         return new(true, plan.Backup.ManifestPath, plan.Files.Count);
@@ -258,7 +262,7 @@ public sealed partial class CloudSaveService
                 RequireUnchangedSnapshot(after, await GetSnapshotAsync(target, game, snapshot.Metadata.Path, token).ConfigureAwait(false));
             }
         }
-        catch (Exception ex) { failure = ex; }
+        catch (Exception ex) { DiagnosticLog.Write("write.failed", ex, ex is XboxServiceException service && service.StatusCode is { } status ? (int)status : null); failure = ex; }
         finally
         {
             if (locked)
@@ -269,7 +273,7 @@ public sealed partial class CloudSaveService
                     using var response = await ManagementRequestAsync(target, game, HttpMethod.Delete,
                         "lock?newSavesUploaded=" + (commitAttempted ? "true" : "false"), null, null, lockId, cleanup.Token).ConfigureAwait(false);
                 }
-                catch { failure = new XboxServiceException((failure?.Message ?? "Cloud update completed") +
+                catch (Exception ex) { DiagnosticLog.Write("write.lock.cleanup.failed", ex); failure = new XboxServiceException((failure?.Message ?? "Cloud update completed") +
                     " The Xbox lock could not be released; wait for the service lock to expire before retrying."); }
             }
         }
@@ -279,7 +283,9 @@ public sealed partial class CloudSaveService
                 (commitAttempted ? " A container update may have reached Xbox. Refresh and inspect before retrying." :
                  locked ? " No container update was requested; staged atoms may remain unreferenced." :
                  lockAttempted ? " No upload was started. If the lock request timed out, wait for expiry." : " No cloud write was started.") +
-                $" Original backup: {plan.Backup.ManifestPath}");
+                $" Original backup: {plan.Backup.ManifestPath}",
+                failure is XboxServiceException denied && denied.IsPermissionDenied,
+                (failure as XboxServiceException)?.StatusCode);
     }
 
     private async Task<HttpResponseMessage> ManagementRequestAsync(CloudTarget target, GameTitle game, HttpMethod method,

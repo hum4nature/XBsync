@@ -11,5 +11,6 @@
     <Compile Include="../../XBsync/Services/CloudSaveService.cs" Link="CloudSaveService.cs" />
     <Compile Include="../../XBsync/Services/CloudSaveService.Management.cs" Link="CloudSaveService.Management.cs" />
     <Compile Include="../../XBsync/Services/SaveBackupStore.cs" Link="SaveBackupStore.cs" />
+      <Compile Include="../../XBsync/Services/DiagnosticLog.cs" Link="DiagnosticLog.cs" />
   </ItemGroup>
 </Project>

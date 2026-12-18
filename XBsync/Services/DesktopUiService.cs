@@ -3,11 +3,10 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation;
-using Windows.Storage;
-using Windows.Storage.Pickers;
+using Microsoft.Windows.Storage.Pickers;
+using System.Diagnostics;
 using XBsync.Models;
 using DispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue;
-using Launcher = Windows.System.Launcher;
 
 namespace XBsync.Services;
 
@@ -21,6 +20,8 @@ public interface IDesktopUiService
     Task<string?> ChooseBackupManifestAsync(CancellationToken cancellationToken);
     Task<bool> ConfirmManagementAsync(string preview, CancellationToken cancellationToken);
     Task OpenDownloadFolderAsync();
+    Task OpenBackupsFolderAsync();
+    Task OpenLogsFolderAsync();
 }
 
 public class DesktopUiService : IDesktopUiService
@@ -88,37 +89,85 @@ public class DesktopUiService : IDesktopUiService
 
     public Task<string?> ChooseDownloadFolderAsync(CancellationToken cancellationToken) => WithModalAsync<string?>(async token =>
     {
-        var picker = new FolderPicker { SuggestedStartLocation = PickerLocationId.Downloads };
-        picker.FileTypeFilter.Add("*");
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(_window!));
-        var operation = picker.PickSingleFolderAsync();
-        var folder = await AwaitModalOperationAsync(operation, operation.Cancel, token);
-        token.ThrowIfCancellationRequested();
-        if (folder is null) return null;
-        if (string.IsNullOrWhiteSpace(folder.Path))
-            throw new IOException("The selected folder must have a local file system path.");
-        DownloadFolder = folder.Path;
-        return folder.Path;
+        var path = await PickPathAsync(true, "*", "Choose download folder", token);
+        if (path is not null) DownloadFolder = path;
+        return path;
     }, cancellationToken);
 
     public Task<string?> ChooseReplacementFileAsync(CancellationToken cancellationToken) =>
-        ChooseFileAsync("*", cancellationToken);
+        WithModalAsync(token => PickPathAsync(false, "*", "Choose replacement save", token), cancellationToken);
 
     public Task<string?> ChooseBackupManifestAsync(CancellationToken cancellationToken) =>
-        ChooseFileAsync(".json", cancellationToken);
+        WithModalAsync(token => PickPathAsync(false, ".json", "Choose backup.json", token), cancellationToken);
 
-    private Task<string?> ChooseFileAsync(string extension, CancellationToken cancellationToken) => WithModalAsync<string?>(async token =>
+    private async Task<string?> PickPathAsync(bool folder, string extension, string title, CancellationToken token)
     {
-        var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.Downloads };
-        picker.FileTypeFilter.Add(extension);
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(_window!));
-        var operation = picker.PickSingleFileAsync();
-        var file = await AwaitModalOperationAsync(operation, operation.Cancel, token);
         token.ThrowIfCancellationRequested();
-        if (file is not null && string.IsNullOrWhiteSpace(file.Path))
-            throw new IOException("The selected file must have a local file system path.");
-        return file?.Path;
-    }, cancellationToken);
+        var stage = folder ? "picker.folder" : extension == ".json" ? "picker.backup" : "picker.replacement";
+        DiagnosticLog.Write(stage + ".open");
+        try
+        {
+            // Desktop pickers use AppWindow.Id, without UWP window initialization.
+            string? path;
+            if (folder)
+            {
+                var picker = new FolderPicker(_window!.AppWindow.Id) { SuggestedStartLocation = PickerLocationId.Downloads };
+                var operation = picker.PickSingleFolderAsync();
+                path = (await AwaitModalOperationAsync(operation, operation.Cancel, token))?.Path;
+            }
+            else
+            {
+                var picker = new FileOpenPicker(_window!.AppWindow.Id) { SuggestedStartLocation = PickerLocationId.Downloads };
+                picker.FileTypeFilter.Add(extension);
+                var operation = picker.PickSingleFileAsync();
+                path = (await AwaitModalOperationAsync(operation, operation.Cancel, token))?.Path;
+            }
+            token.ThrowIfCancellationRequested();
+            DiagnosticLog.Write(stage + (path is null ? ".cancel" : ".selected"));
+            return path;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (ex.HResult == unchecked((int)0x800704C7) && !token.IsCancellationRequested)
+        {
+            DiagnosticLog.Write(stage + ".cancel");
+            return null;
+        }
+        catch (Exception ex)
+        {
+            var id = DiagnosticLog.Write(stage + ".failed", ex);
+            token.ThrowIfCancellationRequested();
+            return await ManualPathAsync(folder, extension, title, id, token);
+        }
+    }
+
+    private async Task<string?> ManualPathAsync(bool folder, string extension, string title, string diagnosticId, CancellationToken token)
+    {
+        var input = new TextBox { PlaceholderText = folder ? @"C:\Users\You\Downloads" : @"C:\Users\You\Downloads\Data",
+            Text = folder ? DownloadFolder : "", MinWidth = 340 };
+        var help = new TextBlock { Text = $"The Windows file browser failed (diagnostic {diagnosticId}). Paste the full local {(folder ? "folder" : "file")} path, or cancel. No transfer starts until you choose a path.", TextWrapping = TextWrapping.Wrap };
+        var error = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        var panel = new StackPanel { Spacing = 12 };
+        panel.Children.Add(help); panel.Children.Add(input); panel.Children.Add(error);
+        var dialog = new ContentDialog { XamlRoot = GetXamlRoot(), Title = title, Content = panel,
+            PrimaryButtonText = "Use path", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close };
+        string? chosen = null;
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            try
+            {
+                var path = input.Text.Trim().Trim('"');
+                if (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\") ||
+                    (folder ? !Directory.Exists(path) : !File.Exists(path)) ||
+                    (!folder && extension != "*" && !string.Equals(Path.GetExtension(path), extension, StringComparison.OrdinalIgnoreCase)))
+                    throw new IOException();
+                chosen = Path.GetFullPath(path);
+            }
+            catch { error.Text = $"Enter an existing local {(folder ? "folder" : "file")} path of the requested type."; args.Cancel = true; }
+        };
+        if (await ShowDialogAsync(dialog, token) != ContentDialogResult.Primary) return null;
+        token.ThrowIfCancellationRequested();
+        return chosen;
+    }
 
     public Task<bool> ConfirmManagementAsync(string preview, CancellationToken cancellationToken) => WithModalAsync(async token =>
     {
@@ -127,7 +176,7 @@ public class DesktopUiService : IDesktopUiService
         var copy = new Button { Content = "Copy preview" };
         copy.Click += (_, _) => CopyText(preview);
         var content = new StackPanel { Spacing = 12 };
-        content.Children.Add(new ScrollViewer { MaxHeight = 300, Content = new TextBlock
+        content.Children.Add(new ScrollViewer { MaxHeight = 400, Content = new TextBlock
             { Text = preview, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true } });
         content.Children.Add(copy);
         content.Children.Add(closed);
@@ -135,6 +184,7 @@ public class DesktopUiService : IDesktopUiService
         var dialog = new ContentDialog
         {
             XamlRoot = GetXamlRoot(), Title = "Cloud save preview", Content = content,
+            MinWidth = 560, MaxWidth = 760,
             PrimaryButtonText = "Apply to Xbox", IsPrimaryButtonEnabled = false,
             CloseButtonText = "Keep preview only", DefaultButton = ContentDialogButton.Close
         };
@@ -146,15 +196,16 @@ public class DesktopUiService : IDesktopUiService
         return await ShowDialogAsync(dialog, token) == ContentDialogResult.Primary;
     }, cancellationToken);
 
-    public Task OpenDownloadFolderAsync() => OnUiAsync(async () =>
+    public Task OpenDownloadFolderAsync() => OpenFolderAsync(DownloadFolder);
+    public Task OpenBackupsFolderAsync() => OpenFolderAsync(SaveBackupStore.Root);
+    public Task OpenLogsFolderAsync() => OpenFolderAsync(DiagnosticLog.DirectoryPath);
+
+    private Task OpenFolderAsync(string path) => OnUiAsync(async () =>
     {
         var token = _windowClosed.Token;
-        var path = DownloadFolder;
         await Task.Run(() => Directory.CreateDirectory(path), token);
         token.ThrowIfCancellationRequested();
-        var folder = await StorageFolder.GetFolderFromPathAsync(path).AsTask(token);
-        if (!await Launcher.LaunchFolderAsync(folder).AsTask(token))
-            throw new IOException("Windows could not open the download folder.");
+        using var process = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
         return true;
     }, _windowClosed.Token);
 
@@ -291,13 +342,17 @@ public class DesktopUiService : IDesktopUiService
         {
             if (!pending.IsCompleted)
             {
-                await OnUiAsync(() =>
+                try
                 {
-                    dismiss();
-                    return Task.FromResult(true);
-                }, CancellationToken.None);
-                try { await pending; }
+                    await OnUiAsync(() =>
+                    {
+                        dismiss();
+                        return Task.FromResult(true);
+                    }, CancellationToken.None);
+                    await pending;
+                }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+                catch (Exception ex) { DiagnosticLog.Write("modal.cleanup.failed", ex); }
             }
         }
     }

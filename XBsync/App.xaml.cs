@@ -48,17 +48,6 @@ public partial class App : Application
         _window.Activate();
     }
 
-    private static void LogCrash(string source, Exception? exception)
-    {
-        try
-        {
-            var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "XBsync");
-            Directory.CreateDirectory(directory);
-            File.AppendAllText(Path.Combine(directory, "crash.log"),
-                $"[{DateTimeOffset.Now:O}] {source}: {exception}{Environment.NewLine}");
-        }
-        catch
-        {
-        }
-    }
+    private static void LogCrash(string source, Exception? exception) =>
+        DiagnosticLog.Write(source == "Xaml" ? "crash.xaml" : "crash.domain", exception);
 }

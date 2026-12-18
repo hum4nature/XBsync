@@ -12,7 +12,7 @@ static void Check(bool value, string message)
 var game = new GameTitle("555", "Test title", "12345678-1234-1234-1234-123456789abc", "Test.PFN", null);
 var fake = new FakeCloud();
 using var client = new HttpClient(fake);
-using var service = new CloudSaveService(client, new XboxAuthenticationService(), client);
+using var service = new CloudSaveService(client, new XboxAuthenticationService(), client, client);
 var token = CancellationToken.None;
 var source = Path.GetTempFileName();
 var backups = new List<string>();
@@ -28,6 +28,24 @@ try
     var preview = await service.ReplaceSelectedAsync("123", game, file, source, (_, _) => Task.FromResult(false), token);
     backups.Add(preview.BackupPath);
     Check(!preview.Applied && fake.Mutations == 0, "Dry run sends no write requests");
+    fake.DenyLock = true;
+    try
+    {
+        await service.ReplaceSelectedAsync("123", game, file, source, (_, _) => Task.FromResult(true), token);
+        throw new Exception("Expected lock denial");
+    }
+    catch (XboxServiceException ex)
+    {
+        Check(ex.StatusCode == HttpStatusCode.Forbidden && ex.Message.Contains("No upload was started"), "Denied lock is reported precisely");
+    }
+    Check(fake.Mutations == 1 && fake.ContainerCommits == 0 && !fake.Locked && fake.Data("data").SequenceEqual(new byte[]{1,2,3}), "403 causes no upload, commit or lock deletion");
+    using var downloaded = new MemoryStream();
+    await service.DownloadAsync("123", game, file, downloaded, null, token);
+    Check(downloaded.ToArray().SequenceEqual(new byte[]{1,2,3}), "Download still works after denied write");
+    using var packed = new MemoryStream();
+    var packedResult = await service.DownloadPackedAsync("123", game, [container], packed, 1, null, token);
+    Check(packed.Length > 0, "Packed download still works after denied write");
+    fake.DenyLock = false;
     var applied = await service.ReplaceSelectedAsync("123", game, file, source, (_, _) => Task.FromResult(true), token);
     backups.Add(applied.BackupPath);
     Check(applied.Applied && fake.Data("data").SequenceEqual(new byte[]{7,8,9}), "Replacement stages fresh atom and verifies bytes");
@@ -74,10 +92,11 @@ sealed class FakeCloud : HttpMessageHandler
     public int Mutations { get; private set; }
     public int ContainerCommits { get; private set; }
     public bool Locked { get; private set; }
+    public bool DenyLock { get; set; }
     private string Etag => $"\"v{Revision}\"";
     public FakeCloud()
     {
-        Mapping["data"] = Guid.NewGuid().ToString("D") + ",binary";
+        Mapping["data"] = Guid.NewGuid().ToString("D");
         Mapping["other"] = OriginalOther;
         _atoms[Mapping["data"]] = [1,2,3];
         _atoms[OriginalOther] = [];
@@ -105,12 +124,13 @@ sealed class FakeCloud : HttpMessageHandler
         if (uri.Host != "titlestorage.xboxlive.com") throw new Exception("Unexpected network destination");
         var suffix = path.Split("/scids/")[1];
         suffix = suffix.Contains('/') ? suffix[(suffix.IndexOf('/') + 1)..] : "";
-        if (method == "GET" && suffix == "") return Json(new { blobs = new[] { new { fileName = Container, displayName = "Slot", eTag = Etag } } });
+        if (method == "GET" && suffix == "") return Json(new { blobs = new[] { new { fileName = Container, displayName = "Slot", eTag = $"\"listing{Revision}\"" } } });
         if (method == "GET" && suffix == Container) return Json(new { atoms = Mapping }, Etag);
         if (method is "GET" or "HEAD" && _atoms.TryGetValue(suffix, out var data))
             return Reply(HttpStatusCode.OK, data, "\"atom\"");
         if (suffix == "lock" && method == "PUT")
         {
+            if (DenyLock) return Reply(HttpStatusCode.Forbidden);
             if (Locked) return Reply(HttpStatusCode.Conflict);
             Locked = true; return Reply(HttpStatusCode.OK);
         }

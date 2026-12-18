@@ -26,3 +26,16 @@ Protocol references: [Save Garage](https://github.com/NotHGM/save-garage) and
 [Xbox Save Sync](https://github.com/lukemarshburn/xbox-save-sync), GPL-3.0.
 
 Run offline checks with `dotnet run --project tests/ManagementChecks`.
+
+## 1C.1 diagnostic build
+
+The desktop picker uses the Windows App SDK desktop API. If the native picker
+throws an error, a local path input is offered; Cancel does not start a transfer.
+The Open Backups Folder and Open Logs Folder commands are available in Settings.
+Logs are stored at `%LOCALAPPDATA%\XBsync\Logs\xbsync.log` and contain fixed
+operation stages, HTTP status, error types and HRESULTs, not tokens or save bytes.
+Read requests preserve the server-provided atom reference and listing ETag;
+write operations use a separate HTTP transport and the manifest version tag.
+A denied lock stops the operation before uploading anything. This release does
+not obtain or impersonate another app's credentials to overcome a denied write.
+The Xbox app's own sign-in does not grant XBsync third-party write authorization.

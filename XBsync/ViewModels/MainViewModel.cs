@@ -807,7 +807,8 @@ public sealed partial class MainViewModel(IXboxAuthenticationService authenticat
             {
                 var path = action == "replace" ? await desktop.ChooseReplacementFileAsync(token) :
                     await desktop.ChooseBackupManifestAsync(token);
-                if (path is null || !TransferContextMatches(game, container, xuid, generation, selection)) return;
+                if (!TransferContextMatches(game, container, xuid, generation, selection)) return;
+                if (path is null) { TransferText = StatusMessage = "Cancelled before backup or upload."; return; }
                 TransferText = "Checking local files and backing up cloud originals...";
                 async Task<bool> Confirm(string preview, CancellationToken cancel)
                 {
@@ -852,6 +853,7 @@ public sealed partial class MainViewModel(IXboxAuthenticationService authenticat
         var request = CancellationTokenSource.CreateLinkedTokenSource(_accountRequest?.Token ?? _lifetime.Token);
         _transferRequest = request;
         ClearError();
+        DiagnosticLog.Write("transfer.begin");
         TransferText = text;
         TransferPercent = 0;
         IsTransferIndeterminate = true;
@@ -867,6 +869,7 @@ public sealed partial class MainViewModel(IXboxAuthenticationService authenticat
         if (selection != _saveGeneration) { TransferText = ""; TransferPercent = 0; }
         IsTransferIndeterminate = false;
         IsTransferring = false;
+        DiagnosticLog.Write("transfer.end");
     }
 
     private void InvalidateTransfer()
@@ -976,14 +979,34 @@ public sealed partial class MainViewModel(IXboxAuthenticationService authenticat
         return name;
     }
 
-    private void ReportTransferError(Exception exception, string fallback) => SetError(exception is XboxServiceException service
-        ? $"{service.Message} {fallback}" : exception is OperationCanceledException ? $"The transfer timed out. {fallback}" : fallback);
+    private void ReportTransferError(Exception exception, string fallback)
+    {
+        var id = DiagnosticLog.Write("transfer.failed", exception);
+        SetError((exception is XboxServiceException service ? $"{service.Message} {fallback}" :
+            exception is OperationCanceledException ? $"The transfer timed out. {fallback}" :
+            $"{fallback} ({exception.GetType().Name}, 0x{exception.HResult:X8})") +
+            $" Diagnostic: {id}. See Open Logs Folder.");
+    }
 
     [RelayCommand]
     private async Task OpenDownloadFolderAsync()
     {
         try { await desktop.OpenDownloadFolderAsync(); }
-        catch (Exception) { SetError("Could not open the download folder. Check that it exists and Windows can access it, then try again."); }
+        catch (Exception ex) { ReportTransferError(ex, "Could not open the download folder."); }
+    }
+
+    [RelayCommand]
+    private async Task OpenBackupsFolderAsync()
+    {
+        try { await desktop.OpenBackupsFolderAsync(); }
+        catch (Exception ex) { ReportTransferError(ex, "Could not open backups folder."); }
+    }
+
+    [RelayCommand]
+    private async Task OpenLogsFolderAsync()
+    {
+        try { await desktop.OpenLogsFolderAsync(); }
+        catch (Exception ex) { ReportTransferError(ex, "Could not open logs folder."); }
     }
 
     private void ClearFiles() { Files.Clear(); SetSelectedFiles([]); IsLoadingFiles = false; }
