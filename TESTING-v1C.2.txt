@@ -1,0 +1,31 @@
+XBsync v1C.2 - Windows x64 test build
+
+1. Extract this ZIP to a new folder and run XBsync.exe.
+2. Open the official Xbox app once and confirm it is signed into the same
+   account as XBsync. Xbox app and Gaming Services must be installed.
+   The Xbox app window can be closed afterward.
+3. Test Download Selected. Keep that unchanged download and your existing backups.
+4. Completely quit the selected game on every device.
+5. Choose one existing file and click the blue Replace Selected button.
+6. For the first test choose the unchanged original file you just downloaded.
+7. Check the backup path in the preview. Select both boxes, then Apply to Xbox.
+8. If XBsync reports verified success, download again and compare the file.
+   Then launch the game on Xbox and check the save loads before testing edits.
+
+If it fails: Settings > Open Logs Folder. Keep xbsync.log and a screenshot
+of the error. Downloads should continue to work after a failed replacement.
+
+Backups: %LOCALAPPDATA%\XBsync\Backups
+Logs:    %LOCALAPPDATA%\XBsync\Logs
+Keep the entire backup directory, including backup.json and all payload files.
+
+Replacement and restore now use an Xbox app native sign-in broker adapted from
+Save Garage and Xbox Save Sync. Cloud control requests use that broker;
+Microsoft-issued blob uploads send no Xbox token. No fallback to the old
+XBsync write authentication is used.
+
+This build has automated simulated-cloud tests. Live native authentication,
+cloud replacement for your title and in-game loading still require your test.
+Replacement/restore supports files up to 64 MiB each on Windows Intel/AMD x64.
+See THIRD-PARTY-NOTICES.md and LICENSE for source attribution and terms.
+Source: https://github.com/hum4nature/XBsync/tree/feature/cloud-save-upload

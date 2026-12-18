@@ -20,6 +20,9 @@ jobs:
         run: dotnet run --project tests/ManagementChecks/ManagementChecks.csproj -c Release
       - name: Publish XBsync
         run: dotnet publish XBsync/XBsync.csproj -c Release -r win-x64 -p:Platform=x64 -o publish
+      - name: Include license and test instructions
+        shell: pwsh
+        run: Copy-Item LICENSE, THIRD-PARTY-NOTICES.md, TESTING-v1C.2.txt -Destination publish/
       - uses: actions/upload-artifact@v4
         with:
           name: XBsync-Win-x64-v1C.2

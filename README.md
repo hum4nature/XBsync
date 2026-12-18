@@ -4,7 +4,15 @@
   <img src="docs/icon.png" width="96" alt="XBsync app icon" />
 </p>
 
-**Version 1.0.2**
+**Development version v1C.2 (1.0.4)**
+
+This fork adds verified backups, replacement and restore of existing save files.
+Replacement/restore uses the signed-in Windows Xbox app through the native broker
+adapted from Save Garage and Xbox Save Sync. Install the official Xbox app and
+Gaming Services, sign into the same account in both apps, then follow
+[the test instructions](TESTING-v1C.2.txt). Live write support for each selected
+game still requires testing. See [management details](docs/cloud-save-management.md)
+and [third-party source attribution](THIRD-PARTY-NOTICES.md).
 
 XBsync is a small Windows app for downloading Xbox cloud saves. It lists what Xbox is holding for a game, downloads the files you want, and saves them to a folder you pick. It's written in C# on .NET 10 with a WinUI 3 interface.
 
