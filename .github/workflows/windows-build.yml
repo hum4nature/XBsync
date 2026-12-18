@@ -1,0 +1,22 @@
+name: Windows development build
+on:
+  push:
+    branches: [feature/cloud-save-upload]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish XBsync
+        run: dotnet publish XBsync/XBsync.csproj -c Release -r win-x64 -p:Platform=x64 -o publish
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XBsync-win-x64
+          path: publish/
+          if-no-files-found: error
