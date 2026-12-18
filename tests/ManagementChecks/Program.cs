@@ -12,7 +12,8 @@ static void Check(bool value, string message)
 var game = new GameTitle("555", "Test title", "12345678-1234-1234-1234-123456789abc", "Test.PFN", null);
 var fake = new FakeCloud();
 using var client = new HttpClient(fake);
-using var service = new CloudSaveService(client, new XboxAuthenticationService(), client, client);
+var factory = new FakeSessionFactory(client);
+using var service = new CloudSaveService(client, new XboxAuthenticationService(), client, factory);
 var token = CancellationToken.None;
 var source = Path.GetTempFileName();
 var backups = new List<string>();
@@ -27,7 +28,25 @@ try
     await File.WriteAllBytesAsync(source, [7, 8, 9]);
     var preview = await service.ReplaceSelectedAsync("123", game, file, source, (_, _) => Task.FromResult(false), token);
     backups.Add(preview.BackupPath);
-    Check(!preview.Applied && fake.Mutations == 0, "Dry run sends no write requests");
+    Check(!preview.Applied && fake.Mutations == 0 && factory.Starts == 0, "Dry run sends no write requests and never starts native sign-in");
+    factory.WrongAccount = true;
+    try { await service.ReplaceSelectedAsync("123", game, file, source, (_, _) => Task.FromResult(true), token); throw new Exception("Expected native mismatch"); }
+    catch (XboxServiceException ex) { Check(ex.Message.Contains("different account") && fake.Mutations == 0, "Mismatched native account is rejected before any write"); }
+    factory.WrongAccount = false;
+    var starts = factory.Starts;
+    using (var cancelled = new CancellationTokenSource())
+    {
+        try
+        {
+            await service.ReplaceSelectedAsync("123", game, file, source, (_, _) => { cancelled.Cancel(); return Task.FromResult(true); }, cancelled.Token);
+            throw new Exception("Expected cancellation");
+        }
+        catch (OperationCanceledException) { Check(factory.Starts == starts && fake.Mutations == 0, "Cancellation at preview starts no native session or write"); }
+    }
+    factory.FailStart = true;
+    try { await service.ReplaceSelectedAsync("123", game, file, source, (_, _) => Task.FromResult(true), token); throw new Exception("Expected failed sign-in"); }
+    catch (XboxServiceException ex) { Check(ex.Message.Contains("sign-in") && fake.Mutations == 0, "Failed native sign-in does not send a write"); }
+    factory.FailStart = false;
     fake.DenyLock = true;
     try
     {
@@ -54,6 +73,17 @@ try
     backups.Add(restored.BackupPath);
     Check(restored.Applied && fake.Data("data").SequenceEqual(new byte[]{1,2,3}) && fake.Data("other").Length == 0, "Restore returns original bytes");
     file = (await service.GetFilesAsync("123", game, (await service.GetContainersAsync("123", game, token)).Single(), token)).Single(f => f.Name == "data");
+    fake.LoseLockReply = true;
+    try { await service.ReplaceSelectedAsync("123", game, file, source, (_, _) => Task.FromResult(true), token); throw new Exception("Expected lost lock reply"); }
+    catch (XboxServiceException) { Check(!fake.Locked && fake.Data("data").SequenceEqual(new byte[]{1,2,3}), "Lost lock reply releases only the operation's own lock without uploading"); }
+    using (var cancelledUpload = new CancellationTokenSource())
+    {
+        fake.AfterBlock = cancelledUpload.Cancel;
+        var beforeCommits = fake.ContainerCommits;
+        try { await service.ReplaceSelectedAsync("123", game, file, source, (_, _) => Task.FromResult(true), cancelledUpload.Token); throw new Exception("Expected cancelled upload"); }
+        catch (XboxServiceException) { Check(fake.ContainerCommits == beforeCommits && !fake.Locked && fake.Data("data").SequenceEqual(new byte[]{1,2,3}), "Cancellation after staging does not commit and releases own lock"); }
+        finally { fake.AfterBlock = null; }
+    }
     var commits = fake.ContainerCommits;
     try
     {
@@ -64,11 +94,31 @@ try
         }, token);
         throw new Exception("Expected conflict");
     }
-    catch (XboxServiceException ex) { Check(ex.Message.Contains("No container update"), "Version conflict blocks container update"); }
-    Check(fake.ContainerCommits == commits && !fake.Locked, "Conflict releases own lock, no commit");
+    catch (XboxServiceException ex) { Check(ex.Message.Contains("No cloud write was started"), "Version conflict blocks write before lock acquisition"); }
+    Check(fake.ContainerCommits == commits && !fake.Locked, "Version conflict leaves no lock or commit");
     var mutations = fake.Mutations;
     try { await service.BackupAllAsync("999", game, token); throw new Exception("Expected account rejection"); }
     catch (XboxServiceException) { Check(fake.Mutations == mutations, "Other account cannot be managed"); }
+    Check(factory.Starts == factory.Disposals, "Every native session is closed on success and failure");
+    var root = "https://titlestorage.xboxlive.com/connectedstorage/users/xuid(123)/scids/" + game.ServiceConfigurationId;
+    foreach (var url in new[] { root.Replace("xuid(123)", "xuid(999)"), root + "extra/lock", root + "/../other", root + "/%2e%2e/other", root.Replace("https:", "http:") })
+    {
+        try { using var wrong = new HttpRequestMessage(HttpMethod.Put, url); XboxAppWriteSession.ValidateRequest(root, wrong); throw new Exception("Expected scope rejection"); }
+        catch (XboxServiceException) { }
+    }
+    Check(true, "Broker rejects different account, different SCID prefix, traversal and insecure URLs");
+    using (var responseRequest = new HttpRequestMessage(HttpMethod.Get, root))
+    {
+        using var error = JsonDocument.Parse("{\"native_error\":\"Some.Exception\",\"hresult\":\"0x80070005\"}");
+        try { XboxAppWriteSession.DecodeResponse(error.RootElement, responseRequest); throw new Exception("Expected native failure"); }
+        catch (XboxServiceException ex) { Check(ex.Message.Contains("0x80070005"), "Native errors encoded as strings are handled correctly"); }
+    }
+    using (var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes("too long\n")))
+    using (var reader = new StreamReader(stream))
+    {
+        try { await XboxAppWriteSession.ReadBoundedLineAsync(reader, 3, token); throw new Exception("Expected bounded IPC rejection"); }
+        catch (IOException) { Check(true, "Oversized broker messages are rejected"); }
+    }
     // Tamper a backup payload and confirm it cannot be used.
     var entry = backup.Entries.Single(e => e.Name == "data");
     await File.WriteAllBytesAsync(SaveBackupStore.PayloadPath(Path.GetDirectoryName(backup.ManifestPath)!, entry.Index), [9,9,9]);
@@ -93,6 +143,8 @@ sealed class FakeCloud : HttpMessageHandler
     public int ContainerCommits { get; private set; }
     public bool Locked { get; private set; }
     public bool DenyLock { get; set; }
+    public bool LoseLockReply { get; set; }
+    public Action? AfterBlock { get; set; }
     private string Etag => $"\"v{Revision}\"";
     public FakeCloud()
     {
@@ -114,11 +166,17 @@ sealed class FakeCloud : HttpMessageHandler
         var uri = request.RequestUri!;
         var method = request.Method.Method;
         var path = Uri.UnescapeDataString(uri.AbsolutePath);
-        if (method is not ("GET" or "HEAD")) Mutations++;
+        if (method is not ("GET" or "HEAD"))
+        {
+            if (uri.Host == "titlestorage.xboxlive.com" && request.Headers.Authorization is not null)
+                throw new Exception("A control write incorrectly used XBsync read credentials");
+            Mutations++;
+        }
         if (uri.Host == "mock.blob.core.windows.net")
         {
             if (!Locked || request.Headers.Authorization is not null) return Reply(HttpStatusCode.Forbidden);
             _blocks[path.TrimStart('/')].Add(await request.Content!.ReadAsByteArrayAsync(token));
+            AfterBlock?.Invoke();
             return Reply(HttpStatusCode.Created);
         }
         if (uri.Host != "titlestorage.xboxlive.com") throw new Exception("Unexpected network destination");
@@ -126,13 +184,15 @@ sealed class FakeCloud : HttpMessageHandler
         suffix = suffix.Contains('/') ? suffix[(suffix.IndexOf('/') + 1)..] : "";
         if (method == "GET" && suffix == "") return Json(new { blobs = new[] { new { fileName = Container, displayName = "Slot", eTag = $"\"listing{Revision}\"" } } });
         if (method == "GET" && suffix == Container) return Json(new { atoms = Mapping }, Etag);
-        if (method is "GET" or "HEAD" && _atoms.TryGetValue(suffix, out var data))
+        if (method is "GET" or "HEAD" && (_atoms.TryGetValue(suffix, out var data) || _atoms.TryGetValue(suffix.Replace(",binary", ""), out data)))
             return Reply(HttpStatusCode.OK, data, "\"atom\"");
         if (suffix == "lock" && method == "PUT")
         {
             if (DenyLock) return Reply(HttpStatusCode.Forbidden);
             if (Locked) return Reply(HttpStatusCode.Conflict);
-            Locked = true; return Reply(HttpStatusCode.OK);
+            Locked = true;
+            if (LoseLockReply) { LoseLockReply = false; throw new HttpRequestException("Simulated lost response"); }
+            return Reply(HttpStatusCode.OK);
         }
         if (suffix == "lock" && method == "DELETE") { Locked = false; return Reply(HttpStatusCode.NoContent); }
         if (!Locked || !request.Headers.Contains("x-xbl-lock-ext")) return Reply(HttpStatusCode.Forbidden);
@@ -159,4 +219,31 @@ sealed class FakeCloud : HttpMessageHandler
         }
         throw new Exception($"Unexpected mock call: {method} {suffix}");
     }
+}
+
+sealed class FakeSessionFactory(HttpClient client) : IXboxWriteSessionFactory
+{
+    public bool WrongAccount { get; set; }
+    public bool FailStart { get; set; }
+    public int Starts { get; private set; }
+    public int Disposals { get; private set; }
+    public Task<IXboxWriteSession> OpenAsync(string xuid, GameTitle game, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (FailStart) throw new XboxServiceException("Simulated native sign-in failure.");
+        Starts++;
+        return Task.FromResult<IXboxWriteSession>(new Session(this, WrongAccount ? "999" : xuid, game.ServiceConfigurationId!));
+    }
+    private sealed class Session(FakeSessionFactory owner, string xuid, string scid) : IXboxWriteSession
+    {
+        public string Xuid => xuid;
+        public string Scid => scid;
+        public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (request.Headers.Authorization is not null) throw new Exception("Read token leaked into native request");
+            return owner.SendAsync(request, token);
+        }
+        public ValueTask DisposeAsync() { owner.Disposals++; return ValueTask.CompletedTask; }
+    }
+    private Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) => client.SendAsync(request, token);
 }

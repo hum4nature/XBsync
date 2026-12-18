@@ -28,10 +28,10 @@
     <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Version>1.0.3</Version>
-    <FileVersion>1.0.3.0</FileVersion>
-    <AssemblyVersion>1.0.3.0</AssemblyVersion>
-    <InformationalVersion>1.0.3-1C.1</InformationalVersion>
+    <Version>1.0.4</Version>
+    <FileVersion>1.0.4.0</FileVersion>
+    <AssemblyVersion>1.0.4.0</AssemblyVersion>
+    <InformationalVersion>1.0.4-1C.2</InformationalVersion>
     <Product>XBsync</Product>
     <AssemblyTitle>XBsync</AssemblyTitle>
   </PropertyGroup>
@@ -44,6 +44,9 @@
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.12" />
     <PackageReference Include="XboxAuthNet" Version="3.0.5" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\Xbox\*.ps1" LogicalName="xbox/%(Filename)%(Extension)" />
   </ItemGroup>
   <ItemGroup>
     <Content Update="Assets\icon.ico">

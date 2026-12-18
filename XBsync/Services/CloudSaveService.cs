@@ -32,7 +32,7 @@ public interface ICloudSaveService
         Func<string, CancellationToken, Task<bool>> confirm, CancellationToken token);
 }
 
-public sealed partial class CloudSaveService(HttpClient httpClient, XboxAuthenticationService authentication, HttpClient? uploadClient = null, HttpClient? managementClient = null) : ICloudSaveService, IDisposable
+public sealed partial class CloudSaveService(HttpClient httpClient, XboxAuthenticationService authentication, HttpClient? uploadClient = null, IXboxWriteSessionFactory? writeSessionFactory = null) : ICloudSaveService, IDisposable
 {
     private const int MaximumJsonBytes = 8 * 1024 * 1024;
     private const int BlockSize = 4 * 1024 * 1024;
@@ -40,10 +40,8 @@ public sealed partial class CloudSaveService(HttpClient httpClient, XboxAuthenti
     private const int ListingConcurrency = 8;
     private const int MetadataConcurrency = 8;
     private static readonly HttpRequestOptionsKey<string> RequestStage = new("XBsync.Stage");
-    private readonly HttpClient _managementClient = managementClient ?? new HttpClient(new HttpClientHandler
-    {
-        AllowAutoRedirect = false, UseCookies = false, Credentials = null
-    }) { Timeout = TimeSpan.FromMinutes(2) };
+    private static readonly HttpRequestOptionsKey<IXboxWriteSession> NativeSession = new("XBsync.NativeSession");
+    private readonly IXboxWriteSessionFactory _writeSessionFactory = writeSessionFactory ?? new XboxAppWriteSessionFactory();
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     public bool IsImplemented => true;
 
@@ -504,11 +502,11 @@ public sealed partial class CloudSaveService(HttpClient httpClient, XboxAuthenti
     private async Task<AtomMetadata> GetAtomMetadataAsync(CloudTarget target, GameTitle game, string atom, CancellationToken cancellationToken)
     {
         _ = AtomId(atom);
-        using var request = CreateRequest(target, game, Uri.EscapeDataString(atom), HttpMethod.Head, null, null);
+        using var request = CreateRequest(target, game, Uri.EscapeDataString(target.WriteSession is not null && !atom.Contains(',') ? atom + ",binary" : atom), HttpMethod.Head, null, null);
         using var response = await SendAsync(request, target.Session, cancellationToken, allowUnsupportedHead: true).ConfigureAwait(false);
         if (response.IsSuccessStatusCode && response.Content.Headers.ContentLength is { } size)
             return new AtomMetadata(size, response.Headers.ETag?.ToString(), response.Content.Headers.LastModified);
-        using var fallback = CreateRequest(target, game, Uri.EscapeDataString(atom), HttpMethod.Get, null, null);
+        using var fallback = CreateRequest(target, game, Uri.EscapeDataString(target.WriteSession is not null && !atom.Contains(',') ? atom + ",binary" : atom), HttpMethod.Get, null, null);
         fallback.Headers.Accept.Clear();
         fallback.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/octet-stream"));
         using var headers = await SendAsync(fallback, target.Session, cancellationToken).ConfigureAwait(false);
@@ -520,7 +518,7 @@ public sealed partial class CloudSaveService(HttpClient httpClient, XboxAuthenti
         string? etag, IProgress<TransferProgress>? progress, CancellationToken cancellationToken)
     {
         _ = AtomId(atom);
-        using var request = CreateRequest(target, game, Uri.EscapeDataString(atom), HttpMethod.Get, null, etag);
+        using var request = CreateRequest(target, game, Uri.EscapeDataString(target.WriteSession is not null && !atom.Contains(',') ? atom + ",binary" : atom), HttpMethod.Get, null, etag);
         request.Headers.Accept.Clear();
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/octet-stream"));
         using var response = await SendAsync(request, target.Session, cancellationToken).ConfigureAwait(false);
@@ -601,7 +599,7 @@ public sealed partial class CloudSaveService(HttpClient httpClient, XboxAuthenti
         HttpMethod method, string? body, string? etag)
     {
         var root = "https://titlestorage.xboxlive.com/connectedstorage/users/xuid(" + target.Xuid +
-            ")/scids/" + Uri.EscapeDataString(game.ServiceConfigurationId!);
+            ")/scids/" + Uri.EscapeDataString(target.WriteSession?.Scid ?? game.ServiceConfigurationId!);
         var uri = new Uri(root + (suffix.StartsWith('?') || suffix.Length == 0 ? suffix : "/" + suffix));
         var request = new HttpRequestMessage(method, uri);
         var stage = suffix.StartsWith("lock?", StringComparison.Ordinal) ? (method == HttpMethod.Put ? "write.lock.acquire" : "write.lock.release") :
@@ -610,7 +608,14 @@ public sealed partial class CloudSaveService(HttpClient httpClient, XboxAuthenti
             suffix.Length == 0 || suffix.StartsWith('?') ? "read.list" :
             suffix.EndsWith("savedGame", StringComparison.OrdinalIgnoreCase) ? "read.container" : "read.atom";
         request.Options.Set(RequestStage, stage);
-        request.Headers.Authorization = new AuthenticationHeaderValue("XBL3.0", $"x={target.Session.UserHash};{target.Session.Token}");
+        if (target.WriteSession is { } native)
+        {
+            request.Options.Set(NativeSession, native);
+            request.Headers.TryAddWithoutValidation("accept-encoding", "identity");
+            request.Headers.TryAddWithoutValidation("accept-language", "en-US");
+            request.Headers.TryAddWithoutValidation("ms-cv", Convert.ToBase64String(Guid.NewGuid().ToByteArray()).TrimEnd('=') + ".0");
+        }
+        else request.Headers.Authorization = new AuthenticationHeaderValue("XBL3.0", $"x={target.Session.UserHash};{target.Session.Token}");
         request.Headers.Add("x-xbl-contract-version", "107");
         if (target.LockId is not null) request.Headers.Add("x-xbl-lock-ext", target.LockId);
         if (!string.IsNullOrWhiteSpace(game.PackageFamilyName)) request.Headers.Add("x-xbl-pfn", game.PackageFamilyName);
@@ -628,12 +633,16 @@ public sealed partial class CloudSaveService(HttpClient httpClient, XboxAuthenti
     {
         CheckSession(session, cancellationToken);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        timeout.CancelAfter(TimeSpan.FromSeconds(80));
         HttpResponseMessage response;
         request.Options.TryGetValue(RequestStage, out var stage);
         stage ??= "storage.request";
-        var transport = stage.StartsWith("write.", StringComparison.Ordinal) ? _managementClient : httpClient;
-        try { response = await transport.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false); }
+        request.Options.TryGetValue(NativeSession, out var native);
+        if (stage.StartsWith("write.", StringComparison.Ordinal) && native is null)
+            throw new XboxServiceException("Xbox app write authorization is required for replacement. No write was sent.");
+        try { response = native is not null
+            ? await native.SendAsync(request, timeout.Token).ConfigureAwait(false)
+            : await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             DiagnosticLog.Write(stage + ".timeout");
@@ -785,8 +794,8 @@ public sealed partial class CloudSaveService(HttpClient httpClient, XboxAuthenti
         _ => new XboxServiceException($"Xbox storage could not complete the request (HTTP {(int)status}). Refresh and try again later.", statusCode: status)
     };
 
-    public void Dispose() { _writeGate.Dispose(); if (uploadClient is null) _uploadClient.Dispose(); if (managementClient is null) _managementClient.Dispose(); }
-    private sealed record CloudTarget(string Xuid, XboxSession Session, string? LockId = null, bool Management = false);
+    public void Dispose() { _writeGate.Dispose(); if (uploadClient is null) _uploadClient.Dispose(); }
+    private sealed record CloudTarget(string Xuid, XboxSession Session, string? LockId = null, bool Management = false, IXboxWriteSession? WriteSession = null);
     private sealed record BlobMetadata(string Path, string? DisplayName, string? ETag, DateTimeOffset? Modified);
     private sealed record ContainerSnapshot(BlobMetadata Metadata, Dictionary<string, string> Atoms, string? ListingETag);
     private sealed record AtomMetadata(long Size, string? ETag, DateTimeOffset? Modified = null);

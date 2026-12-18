@@ -11,8 +11,8 @@ namespace XBsync.Services;
 public sealed partial class CloudSaveService
 {
     // Wire format cross-checked against GPL-3.0 Save Garage (NotHGM/save-garage)
-    // and Xbox Save Sync (lukemarshburn/xbox-save-sync). This implementation uses
-    // XBsync's existing authorized session, never another application's credentials.
+    // and Xbox Save Sync (lukemarshburn/xbox-save-sync). Confirmed writes use
+    // the selected account's native Xbox app session; no tokens enter XBsync.
     private readonly HttpClient _uploadClient = uploadClient ?? new HttpClient(new HttpClientHandler
     {
         AllowAutoRedirect = false, UseCookies = false, UseProxy = false, Credentials = null
@@ -196,6 +196,7 @@ public sealed partial class CloudSaveService
     {
         var summary = $"{game.Name}\nXbox account: {target.Session.Profile.Gamertag}\n{description}\n\n" +
             $"Verified original backup: {plan.Backup.ManifestPath}\n\n" +
+            "Replacement uses the Xbox app for Windows. It must be installed and signed into the same account as XBsync. " +
             "Preview only unless you explicitly confirm. Xbox cloud writes are experimental and may be refused by the service. " +
             "Close the game on every device. A restore covering several containers is not atomic across containers.";
         if (!await confirm(summary, token).ConfigureAwait(false))
@@ -204,8 +205,23 @@ public sealed partial class CloudSaveService
             return new(false, plan.Backup.ManifestPath, plan.Files.Count);
         }
         DiagnosticLog.Write("write.preview.confirmed");
+        if (plan.Files.Any(f => f.Size > XboxAppWriteSession.MaximumPayloadBytes) ||
+            plan.Backup.Entries.Any(e => e.Size > XboxAppWriteSession.MaximumPayloadBytes))
+            throw new XboxServiceException($"Native Xbox replacement currently supports files up to 64 MiB. No cloud write was sent. Original backup: {plan.Backup.ManifestPath}");
         token.ThrowIfCancellationRequested();
-        await ApplyPlanAsync(target, game, plan, token).ConfigureAwait(false);
+        // Native credentials are requested only after the user confirms. The broker
+        // is scoped to this exact account/game and disposed after this operation.
+        try
+        {
+            await using var native = await _writeSessionFactory.OpenAsync(target.Xuid, game, token).ConfigureAwait(false);
+            if (native.Xuid != target.Xuid || !string.Equals(native.Scid, game.ServiceConfigurationId, StringComparison.OrdinalIgnoreCase))
+                throw new XboxServiceException("The Xbox app is connected to a different account or game. No write was sent.");
+            target = target with { WriteSession = native };
+            await ApplyPlanAsync(target, game, plan, token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is XboxServiceException && !ex.Message.Contains(plan.Backup.ManifestPath, StringComparison.Ordinal))
+        { throw new XboxServiceException(ex.Message + $" Original backup: {plan.Backup.ManifestPath}",
+            ((XboxServiceException)ex).IsPermissionDenied, ((XboxServiceException)ex).StatusCode); }
         return new(true, plan.Backup.ManifestPath, plan.Files.Count);
     }
 
@@ -219,10 +235,13 @@ public sealed partial class CloudSaveService
         try
         {
             CheckSession(target.Session, token);
+            DiagnosticLog.Write("native.preflight");
+            await CheckSnapshotsAndBytesAsync(target, game, plan.Snapshots, plan.Backup.Entries, token).ConfigureAwait(false);
             lockAttempted = true;
             using (var response = await ManagementRequestAsync(target, game, HttpMethod.Put,
                 "lock?friendlyName=XBsync", null, null, lockId, token, acquire: true).ConfigureAwait(false)) { }
             locked = true;
+            DiagnosticLog.Write("write.lock.acquired");
             target = target with { LockId = lockId };
             await CheckSnapshotsAndBytesAsync(target, game, plan.Snapshots, plan.Backup.Entries, token).ConfigureAwait(false);
             var uploaded = new Dictionary<(string, string), string>();
@@ -260,18 +279,36 @@ public sealed partial class CloudSaveService
                     if (actual != wanted) throw new XboxServiceException("Readback SHA-256 mismatch. The cloud update could not be verified.");
                 }
                 RequireUnchangedSnapshot(after, await GetSnapshotAsync(target, game, snapshot.Metadata.Path, token).ConfigureAwait(false));
+                DiagnosticLog.Write("write.container.verified");
             }
         }
         catch (Exception ex) { DiagnosticLog.Write("write.failed", ex, ex is XboxServiceException service && service.StatusCode is { } status ? (int)status : null); failure = ex; }
         finally
         {
-            if (locked)
+            // A timed-out lock request may have reached Xbox. Release only the exact
+            // ID generated for this operation; never take over another client's lock.
+            var uncertainLock = lockAttempted && !locked && failure is not null &&
+                (failure as XboxServiceException)?.StatusCode is null;
+            if (locked || uncertainLock)
             {
                 try
                 {
                     using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(35));
-                    using var response = await ManagementRequestAsync(target, game, HttpMethod.Delete,
-                        "lock?newSavesUploaded=" + (commitAttempted ? "true" : "false"), null, null, lockId, cleanup.Token).ConfigureAwait(false);
+                    try
+                    {
+                        using var response = await ManagementRequestAsync(target, game, HttpMethod.Delete,
+                            "lock?newSavesUploaded=" + (commitAttempted ? "true" : "false"), null, null, lockId, cleanup.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is XboxServiceException service && service.StatusCode is null)
+                    {
+                        // A broken pipe cannot be reused. One fresh native connection
+                        // may release our own known lock; no upload/commit is retried.
+                        await using var recovery = await _writeSessionFactory.OpenAsync(target.Xuid, game, cleanup.Token).ConfigureAwait(false);
+                        if (recovery.Xuid != target.Xuid || !string.Equals(recovery.Scid, game.ServiceConfigurationId, StringComparison.OrdinalIgnoreCase)) throw;
+                        using var response = await ManagementRequestAsync(target with { WriteSession = recovery }, game, HttpMethod.Delete,
+                            "lock?newSavesUploaded=" + (commitAttempted ? "true" : "false"), null, null, lockId, cleanup.Token).ConfigureAwait(false);
+                    }
+                    DiagnosticLog.Write("write.lock.released");
                 }
                 catch (Exception ex) { DiagnosticLog.Write("write.lock.cleanup.failed", ex); failure = new XboxServiceException((failure?.Message ?? "Cloud update completed") +
                     " The Xbox lock could not be released; wait for the service lock to expire before retrying."); }
@@ -282,7 +319,7 @@ public sealed partial class CloudSaveService
                 failure is XboxServiceException ? failure.Message : "The cloud update could not complete.") +
                 (commitAttempted ? " A container update may have reached Xbox. Refresh and inspect before retrying." :
                  locked ? " No container update was requested; staged atoms may remain unreferenced." :
-                 lockAttempted ? " No upload was started. If the lock request timed out, wait for expiry." : " No cloud write was started.") +
+                 lockAttempted ? " No upload was started. If lock cleanup failed, wait for the service lock to expire." : " No cloud write was started.") +
                 $" Original backup: {plan.Backup.ManifestPath}",
                 failure is XboxServiceException denied && denied.IsPermissionDenied,
                 (failure as XboxServiceException)?.StatusCode);
