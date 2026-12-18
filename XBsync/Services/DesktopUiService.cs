@@ -17,8 +17,9 @@ public interface IDesktopUiService
     void CopyText(string text);
     Task<string?> ChooseDownloadFolderAsync(CancellationToken cancellationToken);
     Task InvokeAsync(Action action, CancellationToken cancellationToken = default);
-    //Task<string?> ChooseReplacementFileAsync(CancellationToken cancellationToken);
-    //Task<bool> ConfirmReplacementAsync(string name, CancellationToken cancellationToken);
+    Task<string?> ChooseReplacementFileAsync(CancellationToken cancellationToken);
+    Task<string?> ChooseBackupManifestAsync(CancellationToken cancellationToken);
+    Task<bool> ConfirmManagementAsync(string preview, CancellationToken cancellationToken);
     Task OpenDownloadFolderAsync();
 }
 
@@ -100,47 +101,50 @@ public class DesktopUiService : IDesktopUiService
         return folder.Path;
     }, cancellationToken);
 
-    //public Task<string?> ChooseReplacementFileAsync(CancellationToken cancellationToken) => WithModalAsync<string?>(async token =>
-    //{
-        //var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.Downloads };
-        //picker.FileTypeFilter.Add("*");
-        //WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(_window!));
-        //var operation = picker.PickSingleFileAsync();
-        //var file = await AwaitModalOperationAsync(operation, operation.Cancel, token);
-        //token.ThrowIfCancellationRequested();
-        //if (file is not null && string.IsNullOrWhiteSpace(file.Path))
-            //throw new IOException("The selected file must have a local file system path.");
-        //return file?.Path;
-    //}, cancellationToken);
+    public Task<string?> ChooseReplacementFileAsync(CancellationToken cancellationToken) =>
+        ChooseFileAsync("*", cancellationToken);
 
-    //public Task<bool> ConfirmReplacementAsync(string name, CancellationToken cancellationToken)
-    //{
-        //ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        //return WithModalAsync(async token =>
-        //{
-            //var closedGame = new CheckBox { Content = "I have closed the game" };
-            //var content = new StackPanel { Spacing = 12 };
-            //content.Children.Add(new TextBlock
-            //{
-                //Text = $"Replace the cloud save file \"{name}\" with the selected local file? Close the game first to prevent it from overwriting the replacement. The original is backed up before upload in %LOCALAPPDATA%/XBsync/Backups. The replacement and the other file mappings are checked before success is reported. A cancelled or failed request may still have changed the cloud; keep the backup and refresh before retrying.",
-                //TextWrapping = TextWrapping.Wrap
-            //});
-            //content.Children.Add(closedGame);
-            //var dialog = new ContentDialog
-            //{
-                //XamlRoot = GetXamlRoot(),
-                //Title = "Replace cloud save file?",
-                //Content = content,
-                //PrimaryButtonText = "Replace",
-                //IsPrimaryButtonEnabled = false,
-                //CloseButtonText = "Cancel",
-                //DefaultButton = ContentDialogButton.Close
-            //};
-            //closedGame.Checked += (_, _) => dialog.IsPrimaryButtonEnabled = true;
-            //closedGame.Unchecked += (_, _) => dialog.IsPrimaryButtonEnabled = false;
-            //return await ShowDialogAsync(dialog, token) == ContentDialogResult.Primary;
-        //}, cancellationToken);
-    //}
+    public Task<string?> ChooseBackupManifestAsync(CancellationToken cancellationToken) =>
+        ChooseFileAsync(".json", cancellationToken);
+
+    private Task<string?> ChooseFileAsync(string extension, CancellationToken cancellationToken) => WithModalAsync<string?>(async token =>
+    {
+        var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.Downloads };
+        picker.FileTypeFilter.Add(extension);
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(_window!));
+        var operation = picker.PickSingleFileAsync();
+        var file = await AwaitModalOperationAsync(operation, operation.Cancel, token);
+        token.ThrowIfCancellationRequested();
+        if (file is not null && string.IsNullOrWhiteSpace(file.Path))
+            throw new IOException("The selected file must have a local file system path.");
+        return file?.Path;
+    }, cancellationToken);
+
+    public Task<bool> ConfirmManagementAsync(string preview, CancellationToken cancellationToken) => WithModalAsync(async token =>
+    {
+        var closed = new CheckBox { Content = "The game is closed on every device." };
+        var enable = new CheckBox { Content = "Enable experimental cloud writes for this operation." };
+        var copy = new Button { Content = "Copy preview" };
+        copy.Click += (_, _) => CopyText(preview);
+        var content = new StackPanel { Spacing = 12 };
+        content.Children.Add(new ScrollViewer { MaxHeight = 300, Content = new TextBlock
+            { Text = preview, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true } });
+        content.Children.Add(copy);
+        content.Children.Add(closed);
+        content.Children.Add(enable);
+        var dialog = new ContentDialog
+        {
+            XamlRoot = GetXamlRoot(), Title = "Cloud save preview", Content = content,
+            PrimaryButtonText = "Apply to Xbox", IsPrimaryButtonEnabled = false,
+            CloseButtonText = "Keep preview only", DefaultButton = ContentDialogButton.Close
+        };
+        void Update() => dialog.IsPrimaryButtonEnabled = closed.IsChecked == true && enable.IsChecked == true;
+        closed.Checked += (_, _) => Update();
+        closed.Unchecked += (_, _) => Update();
+        enable.Checked += (_, _) => Update();
+        enable.Unchecked += (_, _) => Update();
+        return await ShowDialogAsync(dialog, token) == ContentDialogResult.Primary;
+    }, cancellationToken);
 
     public Task OpenDownloadFolderAsync() => OnUiAsync(async () =>
     {

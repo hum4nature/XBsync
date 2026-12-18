@@ -58,12 +58,12 @@ public sealed partial class MainViewModel(IXboxAuthenticationService authenticat
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(Gamertag), nameof(Xuid), nameof(AvatarUri), nameof(ConnectionText), nameof(AuthenticationVisibility))]
-    [NotifyCanExecuteChangedFor(nameof(CopyXuidCommand), nameof(DisconnectCommand), nameof(RefreshSavesCommand), nameof(DownloadSelectedCommand), nameof(DownloadPackedCommand))]
+    [NotifyCanExecuteChangedFor(nameof(CopyXuidCommand), nameof(DisconnectCommand), nameof(RefreshSavesCommand), nameof(DownloadSelectedCommand), nameof(DownloadPackedCommand), nameof(ReplaceSelectedCommand), nameof(BackupAllCommand), nameof(RestoreBackupCommand))]
     public partial XboxProfile? Profile { get; set; }
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(SignInCommand), nameof(RetrySilentSignInCommand), nameof(RefreshCommand), nameof(RefreshSavesCommand), nameof(DownloadSelectedCommand),
-        nameof(LoadXuidCommand), nameof(UseMyAccountCommand), nameof(DownloadPackedCommand))]
+        nameof(LoadXuidCommand), nameof(UseMyAccountCommand), nameof(DownloadPackedCommand), nameof(ReplaceSelectedCommand), nameof(BackupAllCommand), nameof(RestoreBackupCommand))]
     public partial bool IsBusy { get; set; }
 
     [ObservableProperty]
@@ -71,7 +71,7 @@ public sealed partial class MainViewModel(IXboxAuthenticationService authenticat
     public partial bool IsLoadingGames { get; set; }
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanSelectFiles))]
-    [NotifyCanExecuteChangedFor(nameof(DownloadSelectedCommand), nameof(DownloadPackedCommand))]
+    [NotifyCanExecuteChangedFor(nameof(DownloadSelectedCommand), nameof(DownloadPackedCommand), nameof(ReplaceSelectedCommand), nameof(BackupAllCommand), nameof(RestoreBackupCommand))]
     public partial bool IsLoadingFiles { get; set; }
     [ObservableProperty] public partial string StatusMessage { get; set; } = "Checking local Xbox sign-in…";
     [ObservableProperty] public partial string ErrorMessage { get; set; } = "";
@@ -89,7 +89,7 @@ public sealed partial class MainViewModel(IXboxAuthenticationService authenticat
     public partial bool IsGridView { get; set; }
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(GameDetailsVisibility), nameof(NoGameVisibility))]
-    [NotifyCanExecuteChangedFor(nameof(DownloadPackedCommand), nameof(RefreshSavesCommand), nameof(DownloadSelectedCommand))]
+    [NotifyCanExecuteChangedFor(nameof(DownloadPackedCommand), nameof(RefreshSavesCommand), nameof(DownloadSelectedCommand), nameof(ReplaceSelectedCommand), nameof(BackupAllCommand), nameof(RestoreBackupCommand))]
     public partial GameTitle? SelectedGame { get; set; }
     [ObservableProperty] public partial CloudSaveContainer? SelectedContainer { get; set; }
     [ObservableProperty] public partial CloudSaveFile? FocusedFile { get; set; }
@@ -99,7 +99,7 @@ public sealed partial class MainViewModel(IXboxAuthenticationService authenticat
     public partial int SelectedFileCount { get; set; }
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(TransferVisibility), nameof(CanSelectFiles))]
-    [NotifyCanExecuteChangedFor(nameof(DownloadSelectedCommand), nameof(CancelTransferCommand), nameof(RefreshSavesCommand), nameof(RefreshCommand), nameof(DownloadPackedCommand))]
+    [NotifyCanExecuteChangedFor(nameof(DownloadSelectedCommand), nameof(CancelTransferCommand), nameof(RefreshSavesCommand), nameof(RefreshCommand), nameof(DownloadPackedCommand), nameof(ReplaceSelectedCommand), nameof(BackupAllCommand), nameof(RestoreBackupCommand))]
     public partial bool IsTransferring { get; set; }
     [ObservableProperty] public partial string TransferText { get; set; } = "";
     [ObservableProperty] public partial double TransferPercent { get; set; }
@@ -263,6 +263,7 @@ public sealed partial class MainViewModel(IXboxAuthenticationService authenticat
     private void NotifyTargetState()
     {
         OnPropertyChanged(nameof(IsBrowsingAnotherAccount));
+        NotifyManagementCommands();
         OnPropertyChanged(nameof(XuidSourceText));
         OnPropertyChanged(nameof(XuidNoticeVisibility));
         LoadXuidCommand.NotifyCanExecuteChanged();
@@ -416,6 +417,7 @@ public sealed partial class MainViewModel(IXboxAuthenticationService authenticat
             var containers = await cloud.GetContainersAsync(xuid, storageGame, token);
             if (!Matches(game, xuid, generation, token) || _gameRequest != request) return;
             Containers.ReplaceAll(containers);
+            NotifyManagementCommands();
             var selected = Containers.FirstOrDefault(container => container.Id == preferredContainer) ?? Containers.FirstOrDefault();
             SetContainer(selected);
             if (selected is null) FileStateMessage = "No cloud saves were returned. Play and sync this game with this account, then Refresh saves.";
@@ -504,10 +506,10 @@ public sealed partial class MainViewModel(IXboxAuthenticationService authenticat
         FocusedFile = _selectedFiles.FirstOrDefault();
         OnPropertyChanged(nameof(SelectedFiles));
         DownloadSelectedCommand.NotifyCanExecuteChanged();
+        NotifyManagementCommands();
     }
     private bool CanDownload() => !IsBusy && !IsLoadingFiles && !IsTransferring && Profile is not null && SelectedGame is not null &&
         SelectedContainer is not null && _selectedFiles.Count > 0 && _selectedFiles.All(file => Files.Contains(file) && file.ContainerId == SelectedContainer.Id);
-    //private bool CanReplace() => CanDownload() && _selectedFiles.Count == 1;
 
     private bool CanDownloadAll() => !IsBusy && !IsLoadingFiles && !IsTransferring && Profile is not null && SelectedGame is not null;
 
@@ -761,68 +763,89 @@ public sealed partial class MainViewModel(IXboxAuthenticationService authenticat
         finally { EndTransfer(request, selection); }
     }
 
-    // Upload & Replace was removed from the UI. This backend stays disabled until the replace transport is verified.
-    //[RelayCommand(CanExecute = nameof(CanReplace))]
-    //private async Task UploadReplaceAsync()
-    //{
-        //if (!CanReplace() || Profile is not { } user || SelectedGame is not { } game || SelectedContainer is not { } container) return;
-        //var storageGame = _resolvedStorageIdentity ?? game;
-        //var file = _selectedFiles[0];
-        //var generation = _accountGeneration;
-        //var selection = _saveGeneration;
-        //using var request = BeginTransfer("Choose the replacement file.");
-        //var token = request.Token;
-        //ReplacementResult? completedResult = null;
-        //try
-        //{
-            //var path = await desktop.ChooseReplacementFileAsync(token);
-            //if (!Matches(game, user.Xuid, generation, token) || selection != _saveGeneration) return;
-            //if (path is null) { TransferText = "Replacement cancelled before upload."; return; }
-            //await using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, true);
-            //TransferText = $"Confirm replacement of {file.Name}.";
-            //if (!await desktop.ConfirmReplacementAsync(file.Name, token)) { TransferText = "Replacement cancelled before upload."; return; }
-            //token.ThrowIfCancellationRequested();
-            //if (!TransferContextMatches(game, container, user.Xuid, generation, selection)) return;
-            //TransferText = $"Backing up and replacing {file.Name}...";
-            //var result = await cloud.ReplaceAsync(user.Xuid, storageGame, container, file, source,
-                //CreateTransferProgress(request, game, container, user.Xuid, generation, selection, "Replacing", file, 0, 1, source.Length), token);
-            //token.ThrowIfCancellationRequested();
-            //if (!TransferContextMatches(game, container, user.Xuid, generation, selection)) return;
-            //if (!result.Verified)
-            //{
-                //var backup = string.IsNullOrWhiteSpace(result.BackupPath) ? BackupFolder : result.BackupPath;
-                //throw new XboxServiceException($"The replacement could not be verified. Original backup: {backup}.");
-            //}
-            //completedResult = result;
-            //++_transferProgressGeneration;
-            //TransferPercent = 100;
-            //TransferText = StatusMessage = $"Replacement verified for {file.Name}. Original backup: {(string.IsNullOrWhiteSpace(result.BackupPath) ? BackupFolder : result.BackupPath)}.";
-            //AddActivity(StatusMessage);
-        //}
-        //catch (OperationCanceledException) when (token.IsCancellationRequested)
-        //{
-            //if (TransferContextMatches(game, container, user.Xuid, generation, selection))
-            //{
-                //TransferText = StatusMessage = $"Replacement cancelled. The cloud may have changed; Refresh saves before retrying. Originals backed up before upload remain in {BackupFolder} (%LOCALAPPDATA%/XBsync/Backups).";
-                //AddActivity(StatusMessage);
-            //}
-        //}
-        //catch (Exception exception)
-        //{
-            //if (TransferContextMatches(game, container, user.Xuid, generation, selection))
-            //{
-                //ReportTransferError(exception, $"Replacement failed or could not be verified. Check the local file is readable and the game is closed, then Refresh saves before retrying. Originals backed up before upload remain in {BackupFolder} (%LOCALAPPDATA%/XBsync/Backups).");
-                //TransferText = ErrorMessage;
-                //AddActivity(ErrorMessage);
-            //}
-        //}
-        //finally { EndTransfer(request, selection); }
-        //if (completedResult is not null && Matches(game, user.Xuid, generation, token) && selection == _saveGeneration)
-            //await LoadContainersAsync(game, user.Xuid, generation, container.Id, [completedResult.File.Id]);
-    //}
+    private bool CanManage() => CanDownloadAll() && !IsBrowsingAnotherAccount &&
+        EffectiveXuid is not null && EffectiveXuid == _signedInXuid && Containers.Count > 0;
+    private bool CanReplaceSelected() => CanManage() && CanDownload() && _selectedFiles.Count == 1;
 
-    // TODO: unverified, needs further development - only used by the disabled replacement path.
-    //private static string BackupFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "XBsync", "Backups");
+    private void NotifyManagementCommands()
+    {
+        ReplaceSelectedCommand.NotifyCanExecuteChanged();
+        BackupAllCommand.NotifyCanExecuteChanged();
+        RestoreBackupCommand.NotifyCanExecuteChanged();
+    }
+
+    [RelayCommand(CanExecute = nameof(CanManage))]
+    private Task BackupAllAsync() => RunManagementAsync("backup");
+
+    [RelayCommand(CanExecute = nameof(CanReplaceSelected))]
+    private Task ReplaceSelectedAsync() => RunManagementAsync("replace");
+
+    [RelayCommand(CanExecute = nameof(CanManage))]
+    private Task RestoreBackupAsync() => RunManagementAsync("restore");
+
+    private async Task RunManagementAsync(string action)
+    {
+        if (!CanManage() || (action == "replace" && !CanReplaceSelected()) ||
+            SelectedGame is not { } game || EffectiveXuid is not { } xuid) return;
+        var storageGame = _resolvedStorageIdentity ?? game;
+        var container = SelectedContainer;
+        var file = _selectedFiles.FirstOrDefault();
+        var generation = _accountGeneration;
+        var selection = _saveGeneration;
+        using var request = BeginTransfer(action == "backup" ? "Creating verified backup of this game..." : "Choose the local file.");
+        var token = request.Token;
+        var refresh = false;
+        try
+        {
+            if (action == "backup")
+            {
+                var backup = await cloud.BackupAllAsync(xuid, storageGame, token);
+                if (!TransferContextMatches(game, container, xuid, generation, selection)) return;
+                TransferText = StatusMessage = $"Backed up {backup.Entries.Count} file(s). Manifest: {backup.ManifestPath}";
+            }
+            else
+            {
+                var path = action == "replace" ? await desktop.ChooseReplacementFileAsync(token) :
+                    await desktop.ChooseBackupManifestAsync(token);
+                if (path is null || !TransferContextMatches(game, container, xuid, generation, selection)) return;
+                TransferText = "Checking local files and backing up cloud originals...";
+                async Task<bool> Confirm(string preview, CancellationToken cancel)
+                {
+                    // A modal can be invoked from the service's worker thread.
+                    cancel.ThrowIfCancellationRequested();
+                    return await desktop.ConfirmManagementAsync(preview, cancel);
+                }
+                var result = action == "replace" ? await cloud.ReplaceSelectedAsync(xuid, storageGame, file!, path, Confirm, token) :
+                    await cloud.RestoreBackupAsync(xuid, storageGame, path, Confirm, token);
+                if (!TransferContextMatches(game, container, xuid, generation, selection)) return;
+                refresh = result.Applied;
+                TransferText = StatusMessage = result.Applied ?
+                    $"Verified {result.FileCount} cloud file(s). Original backup: {result.BackupPath}" :
+                    $"Preview completed; no cloud writes. Original backup: {result.BackupPath}";
+            }
+            IsTransferIndeterminate = false;
+            TransferPercent = 100;
+            AddActivity(StatusMessage);
+        }
+        catch (OperationCanceledException)
+        {
+            if (TransferContextMatches(game, container, xuid, generation, selection))
+                TransferText = StatusMessage = "Operation cancelled. Check backups and refresh before retrying.";
+        }
+        catch (Exception exception)
+        {
+            if (TransferContextMatches(game, container, xuid, generation, selection))
+            {
+                ReportTransferError(exception, exception is InvalidDataException ? exception.Message :
+                    "Save management failed. Check the chosen file, disk space and connection. Refresh saves before retrying.");
+                TransferText = ErrorMessage;
+                AddActivity(ErrorMessage);
+            }
+        }
+        finally { EndTransfer(request, selection); }
+        if (refresh && TransferContextMatches(game, container, xuid, generation, selection))
+            await LoadContainersAsync(game, xuid, generation, container?.Id, file is null ? null : [file.Id]);
+    }
 
     private CancellationTokenSource BeginTransfer(string text)
     {

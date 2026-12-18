@@ -13,6 +13,8 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Offline management checks
+        run: dotnet run --project tests/ManagementChecks/ManagementChecks.csproj -c Release
       - name: Publish XBsync
         run: dotnet publish XBsync/XBsync.csproj -c Release -r win-x64 -p:Platform=x64 -o publish
       - uses: actions/upload-artifact@v4

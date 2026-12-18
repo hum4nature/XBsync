@@ -25,12 +25,14 @@ public interface ICloudSaveService
     Task<PackedExtractResult> ExtractPackedToZipAsync(Stream packed, ZipArchive archive, CancellationToken cancellationToken);
     Task DownloadAsync(string xuid, GameTitle game, CloudSaveFile file, Stream destination,
         IProgress<TransferProgress>? progress, CancellationToken cancellationToken);
-    // TODO: unverified, needs further development - the upload/replace transport stays disabled until it is verified end to end.
-    // Task<ReplacementResult> ReplaceAsync(string xuid, GameTitle game, CloudSaveContainer container,
-    //     CloudSaveFile file, Stream replacement, IProgress<TransferProgress>? progress, CancellationToken cancellationToken);
+    Task<SaveBackup> BackupAllAsync(string xuid, GameTitle game, CancellationToken token);
+    Task<SaveManagementResult> ReplaceSelectedAsync(string xuid, GameTitle game, CloudSaveFile file, string sourcePath,
+        Func<string, CancellationToken, Task<bool>> confirm, CancellationToken token);
+    Task<SaveManagementResult> RestoreBackupAsync(string xuid, GameTitle game, string manifestPath,
+        Func<string, CancellationToken, Task<bool>> confirm, CancellationToken token);
 }
 
-public sealed class CloudSaveService(HttpClient httpClient, XboxAuthenticationService authentication) : ICloudSaveService, IDisposable
+public sealed partial class CloudSaveService(HttpClient httpClient, XboxAuthenticationService authentication, HttpClient? uploadClient = null) : ICloudSaveService, IDisposable
 {
     private const int MaximumJsonBytes = 8 * 1024 * 1024;
     private const int BlockSize = 4 * 1024 * 1024;
@@ -38,7 +40,6 @@ public sealed class CloudSaveService(HttpClient httpClient, XboxAuthenticationSe
     private const int ListingConcurrency = 8;
     private const int MetadataConcurrency = 8;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
-    private readonly ECDsa _signingKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
     public bool IsImplemented => true;
 
     public async Task<IReadOnlyList<CloudSaveContainer>> GetContainersAsync(string xuid, GameTitle game, CancellationToken cancellationToken)
@@ -384,128 +385,6 @@ public sealed class CloudSaveService(HttpClient httpClient, XboxAuthenticationSe
         throw MalformedPack();
     }
 
-    // Unverified upload/replace transport: needs further development before it can be re-enabled.
-    // TODO: unverified, needs further development.
-    //public async Task<ReplacementResult> ReplaceAsync(string xuid, GameTitle game, CloudSaveContainer container,
-        //CloudSaveFile file, Stream replacement, IProgress<TransferProgress>? progress, CancellationToken cancellationToken)
-    //{
-        //if (!replacement.CanRead || !replacement.CanSeek)
-            //throw new XboxServiceException("Choose a readable local file for replacement.");
-        //var size = replacement.Length - replacement.Position;
-        //if (size < 0 || size > int.MaxValue)
-            //throw new XboxServiceException("The connected-storage upload protocol supports replacement files up to 2 GB.");
-        //if (file.ContainerId != container.Id) throw Changed();
-        //var session = GetSession(xuid, game, cancellationToken);
-        //await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        //string? backupPath = null;
-        //var commitStarted = false;
-        //try
-        //{
-            //var before = await GetSnapshotAsync(session, game, container.Id, cancellationToken).ConfigureAwait(false);
-            //var atom = RequireCurrentFile(before, file);
-            //var atomId = AtomId(atom);
-            //if (before.Atoms.Values.Count(value => AtomId(value) == atomId) != 1)
-                //throw new XboxServiceException("This storage atom is shared by multiple files. Replacement is unavailable because it could alter another file.");
-            //var originalMetadata = await GetAtomMetadataAsync(session, game, atom, cancellationToken).ConfigureAwait(false);
-            //if (file.ETag is not null && file.ETag != originalMetadata.ETag) throw Changed();
-            //if (originalMetadata.ETag is null || originalMetadata.ETag.StartsWith("W/", StringComparison.OrdinalIgnoreCase))
-                //throw new XboxServiceException("Xbox did not provide a strong file version tag. This file can be downloaded, but replacement is unavailable because concurrent cloud changes could be overwritten. Refresh saves to retry.");
-            //await RequireExclusiveAtomAsync(session, game, before, atomId, cancellationToken).ConfigureAwait(false);
-//
-            //var backupDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                //"XBsync", "Backups", Guid.NewGuid().ToString("N"));
-            //Directory.CreateDirectory(backupDirectory);
-            //var originalPath = Path.Combine(backupDirectory, SafeFileName(file.Name));
-            //var partialPath = originalPath + ".partial";
-            //try
-            //{
-                //await using (var backup = new FileStream(partialPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true))
-                    //await CopyAtomAsync(session, game, atom, backup, originalMetadata.ETag,
-                        //null, cancellationToken).ConfigureAwait(false);
-                //File.Move(partialPath, originalPath);
-                //backupPath = originalPath;
-            //}
-            //finally
-            //{
-                //if (File.Exists(partialPath)) File.Delete(partialPath);
-            //}
-//
-            //var allocationBody = JsonSerializer.Serialize(new { size = (int)size });
-            //using var allocation = await RequestJsonAsync(session, game, "atoms/" + atomId, HttpMethod.Post,
-                //allocationBody, originalMetadata.ETag, cancellationToken).ConfigureAwait(false);
-            //var blobUri = RequireString(allocation.RootElement, "blobUri");
-            //var uploadUri = ValidateUploadUri(blobUri);
-            //var blocks = new List<string>();
-            //var firstBlockId = RandomNumberGenerator.GetInt32(int.MaxValue - 512);
-            //var buffer = new byte[BlockSize];
-            //var remaining = size;
-            //var transferred = 0L;
-            //using var uploadedHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            //progress?.Report(new TransferProgress(0, size));
-            //while (remaining > 0)
-            //{
-                //CheckSession(session, cancellationToken);
-                //var count = (int)Math.Min(buffer.Length, remaining);
-                //await replacement.ReadExactlyAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
-                //var blockNumber = new byte[4];
-                //BinaryPrimitives.WriteInt32LittleEndian(blockNumber, firstBlockId + blocks.Count);
-                //var blockId = Convert.ToBase64String(blockNumber);
-                //var blockUri = new Uri(uploadUri.GetLeftPart(UriPartial.Path) + "?comp=block&blockId=" +
-                    //Uri.EscapeDataString(blockId) + "&" + uploadUri.Query.TrimStart('?'));
-                //using var request = new HttpRequestMessage(HttpMethod.Put, blockUri);
-                //request.Headers.Add("x-ms-blob-type", "BlockBlob");
-                //request.Content = new ByteArrayContent(buffer, 0, count);
-                //using var response = await SendAsync(request, session, cancellationToken).ConfigureAwait(false);
-                //uploadedHash.AppendData(buffer, 0, count);
-                //blocks.Add(blockId);
-                //remaining -= count;
-                //transferred += count;
-                //progress?.Report(new TransferProgress(transferred, size));
-            //}
-            //if (replacement.Position != replacement.Length)
-                //throw new XboxServiceException("The local replacement file changed while it was being uploaded. Retry with a stable copy.");
-//
-            //var latest = await GetSnapshotAsync(session, game, container.Id, cancellationToken).ConfigureAwait(false);
-            //RequireUnchangedSnapshot(before, latest);
-            //await RequireExclusiveAtomAsync(session, game, latest, atomId, cancellationToken).ConfigureAwait(false);
-            //var currentMetadata = await GetAtomMetadataAsync(session, game, atom, cancellationToken).ConfigureAwait(false);
-            //if (currentMetadata.ETag != originalMetadata.ETag) throw Changed();
-            //CheckSession(session, cancellationToken);
-            //var commitBody = JsonSerializer.Serialize(new { BlockIds = blocks, Size = (int)size });
-            //using (var request = CreateRequest(session, game, "atoms/" + atomId + "?commit=true", HttpMethod.Post,
-                //commitBody, currentMetadata.ETag))
-            //{
-                //commitStarted = true;
-                //using var response = await SendAsync(request, session, cancellationToken).ConfigureAwait(false);
-            //}
-//
-            //var actualHash = await CopyAtomAsync(session, game, atom, Stream.Null, null, null, cancellationToken).ConfigureAwait(false);
-            //if (!CryptographicOperations.FixedTimeEquals(uploadedHash.GetHashAndReset(), actualHash))
-                //throw new XboxServiceException("The committed cloud bytes differ from the uploaded file. The replacement cannot be reported as successful.");
-            //var after = await GetSnapshotAsync(session, game, container.Id, cancellationToken).ConfigureAwait(false);
-            //if (!SameAtoms(before.Atoms, after.Atoms))
-                //throw new XboxServiceException("The container's file references changed during replacement. Refresh and review the save before continuing.");
-            //var finalMetadata = await GetAtomMetadataAsync(session, game, atom, cancellationToken).ConfigureAwait(false);
-            //CheckSession(session, cancellationToken);
-            //return new ReplacementResult(MakeFile(after, file.Id, atom, finalMetadata) with { Size = size }, true)
-                //{ BackupPath = backupPath };
-        //}
-        //catch (OperationCanceledException) { throw; }
-        //catch (XboxServiceException exception) when (backupPath is not null)
-        //{
-            //throw new XboxServiceException(exception.Message + (commitStarted ?
-                //" The commit may have reached the service; refresh before retrying." : " No file commit was requested.") +
-                //" Original backup: " + backupPath, exception.IsPermissionDenied, exception.StatusCode);
-        //}
-        //catch (Exception exception) when (exception is IOException or HttpRequestException)
-        //{
-            //throw new XboxServiceException("Replacement could not complete. " + (commitStarted ?
-                //"The commit may have reached the service; refresh before retrying. " : "No file commit was requested. ") +
-                //(backupPath is null ? "Check your connection and local disk space." : "Original backup: " + backupPath));
-        //}
-        //finally { _writeGate.Release(); }
-    //}
-
     private async Task<List<PackedEntry>> PlanEntriesAsync(CloudTarget target, GameTitle game,
         IReadOnlyList<BlobMetadata> metadata, IReadOnlyList<CloudSaveContainer> containers, CancellationToken cancellationToken)
     {
@@ -590,43 +469,40 @@ public sealed class CloudSaveService(HttpClient httpClient, XboxAuthenticationSe
     private async Task<ContainerSnapshot> GetSnapshotAsync(CloudTarget target, GameTitle game, BlobMetadata metadata,
         CancellationToken cancellationToken)
     {
+        string? manifestETag = null;
         using var document = await RequestJsonAsync(target, game, EncodePath(metadata.Path), HttpMethod.Get, null, null,
-            cancellationToken).ConfigureAwait(false);
-        if (!TryProperty(document.RootElement, "atoms", out var atoms) || atoms.ValueKind != JsonValueKind.Object) throw InvalidResponse();
+            cancellationToken, response => manifestETag = response.Headers.ETag?.ToString()).ConfigureAwait(false);
+        if (!TryProperty(document.RootElement, "atoms", out var atoms)) throw InvalidResponse();
         var references = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var atom in atoms.EnumerateObject())
+        void Add(string name, string reference)
         {
-            if (string.IsNullOrWhiteSpace(atom.Name) || atom.Name.Length > 4096 || atom.Value.ValueKind != JsonValueKind.String) throw InvalidResponse();
-            var reference = atom.Value.GetString()!;
+            if (string.IsNullOrWhiteSpace(name) || name.Length > 4096) throw InvalidResponse();
             _ = AtomId(reference);
-            if (references.Count >= MaximumItems || !references.TryAdd(atom.Name, reference)) throw InvalidResponse();
+            if (references.Count >= MaximumItems || !references.TryAdd(name, reference)) throw InvalidResponse();
         }
+        if (atoms.ValueKind == JsonValueKind.Object)
+            foreach (var atom in atoms.EnumerateObject())
+            {
+                if (atom.Value.ValueKind != JsonValueKind.String) throw InvalidResponse();
+                Add(atom.Name, atom.Value.GetString()!);
+            }
+        else if (atoms.ValueKind == JsonValueKind.Array)
+            foreach (var atom in atoms.EnumerateArray())
+                Add(RequireString(atom, "name"), RequireString(atom, "atom"));
+        else throw InvalidResponse();
+        metadata = metadata with { ETag = manifestETag ?? metadata.ETag };
         CheckSession(target.Session, cancellationToken);
         return new ContainerSnapshot(metadata, references);
     }
 
-    //private async Task RequireExclusiveAtomAsync(XboxSession session, GameTitle game, ContainerSnapshot selected,
-        //string atomId, CancellationToken cancellationToken)
-    //{
-        //var containers = await GetMetadataAsync(session, game, cancellationToken).ConfigureAwait(false);
-        //var current = containers.SingleOrDefault(container => container.Path == selected.Metadata.Path) ?? throw Changed();
-        //if (current.ETag != selected.Metadata.ETag) throw Changed();
-        //foreach (var container in containers.Where(container => container.Path != selected.Metadata.Path))
-        //{
-            //var snapshot = await GetSnapshotAsync(session, game, container, cancellationToken).ConfigureAwait(false);
-            //if (snapshot.Atoms.Values.Any(reference => AtomId(reference) == atomId))
-                //throw new XboxServiceException("This storage atom is shared with another save container. Replacement is unavailable because it could alter another save.");
-        //}
-    //}
-
     private async Task<AtomMetadata> GetAtomMetadataAsync(CloudTarget target, GameTitle game, string atom, CancellationToken cancellationToken)
     {
         _ = AtomId(atom);
-        using var request = CreateRequest(target, game, Uri.EscapeDataString(atom), HttpMethod.Head, null, null);
+        using var request = CreateRequest(target, game, Uri.EscapeDataString(atom.Contains(',') ? atom : atom + ",binary"), HttpMethod.Head, null, null);
         using var response = await SendAsync(request, target.Session, cancellationToken, allowUnsupportedHead: true).ConfigureAwait(false);
         if (response.IsSuccessStatusCode && response.Content.Headers.ContentLength is { } size)
             return new AtomMetadata(size, response.Headers.ETag?.ToString(), response.Content.Headers.LastModified);
-        using var fallback = CreateRequest(target, game, Uri.EscapeDataString(atom), HttpMethod.Get, null, null);
+        using var fallback = CreateRequest(target, game, Uri.EscapeDataString(atom.Contains(',') ? atom : atom + ",binary"), HttpMethod.Get, null, null);
         fallback.Headers.Accept.Clear();
         fallback.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/octet-stream"));
         using var headers = await SendAsync(fallback, target.Session, cancellationToken).ConfigureAwait(false);
@@ -638,7 +514,7 @@ public sealed class CloudSaveService(HttpClient httpClient, XboxAuthenticationSe
         string? etag, IProgress<TransferProgress>? progress, CancellationToken cancellationToken)
     {
         _ = AtomId(atom);
-        using var request = CreateRequest(target, game, Uri.EscapeDataString(atom), HttpMethod.Get, null, etag);
+        using var request = CreateRequest(target, game, Uri.EscapeDataString(atom.Contains(',') ? atom : atom + ",binary"), HttpMethod.Get, null, etag);
         request.Headers.Accept.Clear();
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/octet-stream"));
         using var response = await SendAsync(request, target.Session, cancellationToken).ConfigureAwait(false);
@@ -683,10 +559,11 @@ public sealed class CloudSaveService(HttpClient httpClient, XboxAuthenticationSe
     }
 
     private async Task<JsonDocument> RequestJsonAsync(CloudTarget target, GameTitle game, string suffix,
-        HttpMethod method, string? body, string? etag, CancellationToken cancellationToken)
+        HttpMethod method, string? body, string? etag, CancellationToken cancellationToken, Action<HttpResponseMessage>? inspect = null)
     {
         using var request = CreateRequest(target, game, suffix, method, body, etag);
         using var response = await SendAsync(request, target.Session, cancellationToken).ConfigureAwait(false);
+        inspect?.Invoke(response);
         if (response.Content.Headers.ContentLength is > MaximumJsonBytes) throw InvalidResponse();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
@@ -722,13 +599,13 @@ public sealed class CloudSaveService(HttpClient httpClient, XboxAuthenticationSe
         var request = new HttpRequestMessage(method, uri);
         request.Headers.Authorization = new AuthenticationHeaderValue("XBL3.0", $"x={target.Session.UserHash};{target.Session.Token}");
         request.Headers.Add("x-xbl-contract-version", "107");
+        if (target.LockId is not null) request.Headers.Add("x-xbl-lock-ext", target.LockId);
         if (!string.IsNullOrWhiteSpace(game.PackageFamilyName)) request.Headers.Add("x-xbl-pfn", game.PackageFamilyName);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         if (etag is not null) request.Headers.TryAddWithoutValidation("If-Match", etag);
         if (body is not null)
         {
             request.Content = new StringContent(body, Encoding.UTF8, "application/json");
-            request.Headers.Add("Signature", Sign(uri, body));
         }
         return request;
     }
@@ -783,22 +660,6 @@ public sealed class CloudSaveService(HttpClient httpClient, XboxAuthenticationSe
             throw new OperationCanceledException("The Xbox account changed during this request.", cancellationToken);
         if (session.ExpiresAt <= DateTimeOffset.UtcNow)
             throw new XboxServiceException("Your Xbox sign-in expired. Sign in again before continuing.", true);
-    }
-
-    private string Sign(Uri uri, string body)
-    {
-        var timestamp = checked((ulong)(DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 11644473600L) * 10000000UL);
-        var text = Encoding.ASCII.GetBytes("POST\0" + uri.PathAndQuery + "\0\0" + body + "\0");
-        var payload = new byte[14 + text.Length];
-        BinaryPrimitives.WriteInt32BigEndian(payload, 1);
-        BinaryPrimitives.WriteUInt64BigEndian(payload.AsSpan(5), timestamp);
-        text.CopyTo(payload, 14);
-        var signature = _signingKey.SignData(payload, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
-        var header = new byte[12 + signature.Length];
-        BinaryPrimitives.WriteInt32BigEndian(header, 1);
-        BinaryPrimitives.WriteUInt64BigEndian(header.AsSpan(4), timestamp);
-        signature.CopyTo(header, 12);
-        return Convert.ToBase64String(header);
     }
 
     private static CloudSaveFile MakeFile(ContainerSnapshot snapshot, string name, string atom, AtomMetadata metadata)
@@ -900,8 +761,8 @@ public sealed class CloudSaveService(HttpClient httpClient, XboxAuthenticationSe
         _ => new XboxServiceException($"Xbox storage could not complete the request (HTTP {(int)status}). Refresh and try again later.", statusCode: status)
     };
 
-    public void Dispose() { _signingKey.Dispose(); _writeGate.Dispose(); }
-    private sealed record CloudTarget(string Xuid, XboxSession Session);
+    public void Dispose() { _writeGate.Dispose(); if (uploadClient is null) _uploadClient.Dispose(); }
+    private sealed record CloudTarget(string Xuid, XboxSession Session, string? LockId = null);
     private sealed record BlobMetadata(string Path, string? DisplayName, string? ETag, DateTimeOffset? Modified);
     private sealed record ContainerSnapshot(BlobMetadata Metadata, Dictionary<string, string> Atoms);
     private sealed record AtomMetadata(long Size, string? ETag, DateTimeOffset? Modified = null);
